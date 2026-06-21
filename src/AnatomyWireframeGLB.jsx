@@ -110,34 +110,43 @@ export default function AnatomyWireframeGLB() {
       if (!ref) return;
       ref.geometry.computeBoundingBox();
       const bb = ref.geometry.boundingBox;
-      const ylo = bb.min.y, H = (bb.max.y - bb.min.y) || 1;
-      const cx = (bb.min.x + bb.max.x) / 2;
-      const cz = (bb.min.z + bb.max.z) / 2;
+      // The two source models use different up-axes (male is Y-up, the female
+      // GLB is authored Z-up). Detect the height axis as the LONGEST bbox
+      // dimension, and treat the other two as the radial (girth) plane.
+      const ext = [bb.max.x - bb.min.x, bb.max.y - bb.min.y, bb.max.z - bb.min.z];
+      const hAxis = ext.indexOf(Math.max(ext[0], ext[1], ext[2])); // 0=x,1=y,2=z
+      const rAxes = [0, 1, 2].filter((a) => a !== hAxis);           // radial plane
+      const mn = [bb.min.x, bb.min.y, bb.min.z];
+      const mx = [bb.max.x, bb.max.y, bb.max.z];
+      const hlo = mn[hAxis], H = (mx[hAxis] - mn[hAxis]) || 1;
+      const c0 = (mn[rAxes[0]] + mx[rAxes[0]]) / 2;
+      const c1 = (mn[rAxes[1]] + mx[rAxes[1]]) / 2;
+      // PUSH is expressed as a fraction of body height so it feels the same on
+      // models of different scales.
+      const push = PUSH * (H / 6.0);
+
       g.traverse((o) => {
         if (!o.isMesh) return;
         const posAttr = o.geometry.getAttribute("position");
         const N = posAttr.count;
         const base = new Float32Array(posAttr.array);
         const wgt = new Float32Array(N);
-        const dir = new Float32Array(N * 2); // outward x,z unit dir
+        const dir = new Float32Array(N * 2); // outward dir in the 2 radial axes
         for (let i = 0; i < N; i++) {
-          const x = base[i * 3], y = base[i * 3 + 1], z = base[i * 3 + 2];
-          const frac = (y - ylo) / H;
+          const p = [base[i * 3], base[i * 3 + 1], base[i * 3 + 2]];
+          const frac = (p[hAxis] - hlo) / H;
           const t = (frac - WAIST) / WIDTH;
           let w = Math.exp(-t * t);
-          // smooth upper cutoff so the bra / upper chest never morphs
           let cut = Math.min(1, Math.max(0, (CUT_HI - frac) / (CUT_HI - CUT_LO)));
           cut = cut * cut * (3 - 2 * cut);
           w *= cut;
           wgt[i] = w < 0.01 ? 0 : w;
-          const dx = x - cx, dz = z - cz;
-          const r = Math.hypot(dx, dz) || 1e-5;
-          dir[i * 2] = dx / r;
-          dir[i * 2 + 1] = dz / r;
-          // store forward bias factor folded into weight direction magnitude
-          // (belly grows more in front): encode via sign of dz at apply time.
+          const d0 = p[rAxes[0]] - c0, d1 = p[rAxes[1]] - c1;
+          const r = Math.hypot(d0, d1) || 1e-5;
+          dir[i * 2] = d0 / r;
+          dir[i * 2 + 1] = d1 / r;
         }
-        o.userData.morph = { base, wgt, dir, cz };
+        o.userData.morph = { base, wgt, dir, rAxes, push };
         morphMeshes.push(o);
       });
     };
@@ -148,19 +157,16 @@ export default function AnatomyWireframeGLB() {
         if (!m) return;
         const posAttr = o.geometry.getAttribute("position");
         const arr = posAttr.array;
-        const { base, wgt, dir } = m;
+        const { base, wgt, dir, rAxes, push } = m;
+        const a0 = rAxes[0], a1 = rAxes[1];
         for (let i = 0; i < wgt.length; i++) {
+          // reset to rest, then displace only in the radial plane
+          arr[i * 3] = base[i * 3]; arr[i * 3 + 1] = base[i * 3 + 1]; arr[i * 3 + 2] = base[i * 3 + 2];
           const w = wgt[i];
-          if (w <= 0) {
-            arr[i * 3] = base[i * 3]; arr[i * 3 + 1] = base[i * 3 + 1]; arr[i * 3 + 2] = base[i * 3 + 2];
-            continue;
-          }
-          const dz = dir[i * 2 + 1];
-          const fwd = 1.0 + 0.6 * Math.max(dz, 0);   // bulge more in front
-          const disp = amount * w * PUSH * fwd;
-          arr[i * 3]     = base[i * 3]     + dir[i * 2] * disp;
-          arr[i * 3 + 1] = base[i * 3 + 1];
-          arr[i * 3 + 2] = base[i * 3 + 2] + dir[i * 2 + 1] * disp;
+          if (w <= 0) continue;
+          const disp = amount * w * push;
+          arr[i * 3 + a0] = base[i * 3 + a0] + dir[i * 2] * disp;
+          arr[i * 3 + a1] = base[i * 3 + a1] + dir[i * 2 + 1] * disp;
         }
         posAttr.needsUpdate = true;
         o.geometry.computeBoundingSphere();
